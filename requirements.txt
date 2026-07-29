@@ -1,7 +1,6 @@
 flask
 opencv-python-headless
-moviepy
 numpy
-SpeechRecognition
+faster-whisper
 openai
 flask-cors

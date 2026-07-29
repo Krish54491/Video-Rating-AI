@@ -1,15 +1,17 @@
-from random import randint
+import uuid
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
-import moviepy as mp
 import numpy as np
 import os
-import speech_recognition as sr
 import re
 from openai import OpenAI
-from flask import Flask, request, redirect, url_for, render_template_string, send_file, jsonify
+from flask import Flask, request, send_file, jsonify
 from flask_cors import CORS
-import shutil
+from faster_whisper import WhisperModel
 
 app = Flask(__name__)
 CORS(app,
@@ -28,6 +30,9 @@ ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'webm'}
 
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
+
+MAX_CONCURRENT = 2
+whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
 
 
 def extract_frames(video_path, frame_interval=30):
@@ -55,34 +60,111 @@ def average_blurriness(video_path):
     scores = [blurriness_score(f) for f in frames]
     return np.mean(scores)
 
-def extract_audio(video_path, audio_path):
-    video = mp.VideoFileClip(video_path)
-    video.audio.write_audiofile(audio_path)
-    transcribedCount = 0 
+def extract_audio(video_path):
+    segments, info = whisper_model.transcribe(
+        video_path,
+        language="en",
+        beam_size=5,
+        vad_filter=True,
+    )
+
     transcript = ""
-    unclear_audio = 0
     clear_audio = 0
-    r = sr.Recognizer()
-    with sr.AudioFile(audio_path) as source:
-        totalDuration = int(source.DURATION)
-        chunkDuration = 30 # change this to change how long it listens before transcribing (less is recommended) the shorter it is the longer the rating will take
-        for i in range(0, totalDuration, chunkDuration):
-            transcribedCount += 1
-            try:
-                audio = r.record(source,duration=chunkDuration)
-                text = r.recognize_google(audio)
-                if(len(text) > 10):
-                    clear_audio+=1
-                transcript += text + "\n "
-                with open("transcription.txt", "w") as f:
-                    f.write(transcript)
-            except sr.UnknownValueError:
-                unclear_audio += 1
-            except sr.RequestError as e:
-                print("Could not request results from Google Speech Recognition service; {0}".format(e))
-        video.audio.close()
-        video.close()
-        return transcript, clear_audio, unclear_audio, transcribedCount
+    unclear_audio = 0
+    transcribedCount = 0
+
+    for segment in segments:
+        text = segment.text.strip()
+        transcribedCount += 1
+        if len(text) > 10:
+            clear_audio += 1
+        else:
+            unclear_audio += 1
+        transcript += text + "\n "
+
+    video_stem = os.path.splitext(os.path.basename(video_path))[0]
+    transcript_path = os.path.join(UPLOAD_FOLDER, f"transcription_{video_stem}.txt")
+    with open(transcript_path, "w") as f:
+        f.write(transcript)
+
+    return transcript, clear_audio, unclear_audio, transcribedCount
+
+
+job_queue = deque()
+job_status = {}
+queue_lock = threading.Lock()
+JOB_TTL = 3600  # seconds – remove completed/errored jobs after 1 hour
+TRANSCRIPT_TTL = 300  # seconds – remove transcript files after 5 minutes
+
+def _delete_file(path, retries=5, delay=0.5):
+    """Delete a file with retries to handle Windows file locking."""
+    for i in range(retries):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+            return True
+        except PermissionError:
+            if i < retries - 1:
+                time.sleep(delay)
+        except OSError:
+            return False
+    return False
+
+def process_job(job_id, video_path):
+    try:
+        print(f"[{job_id}] Processing started for {video_path}")
+        job_status[job_id]["status"] = "processing"
+        job_status[job_id]["queue_position"] = 0
+        result = rate_video(video_path)
+        job_status[job_id]["result"] = result
+        job_status[job_id]["status"] = "done"
+        print(f"[{job_id}] Processing completed successfully")
+    except Exception as e:
+        print(f"[{job_id}] Processing failed: {e}")
+        import traceback
+        traceback.print_exc()
+        job_status[job_id]["status"] = "error"
+        job_status[job_id]["result"] = str(e)
+    finally:
+        if _delete_file(video_path):
+            print(f"[{job_id}] Cleaned up video file: {video_path}")
+        else:
+            print(f"[{job_id}] Failed to clean up video file: {video_path}")
+
+def queue_manager():
+    while True:
+        with queue_lock:
+            # Cleanup abandoned jobs (done/error older than JOB_TTL)
+            now = time.time()
+            stale = [jid for jid, j in job_status.items()
+                     if j["status"] in ("done", "error")
+                     and now - j.get("created_at", now) > JOB_TTL]
+            for jid in stale:
+                video_path = job_status[jid].get("video_path")
+                _delete_file(video_path)
+                del job_status[jid]
+
+            # Cleanup old transcript files
+            for f in os.listdir(UPLOAD_FOLDER):
+                if f.startswith("transcription_") and f.endswith(".txt"):
+                    fpath = os.path.join(UPLOAD_FOLDER, f)
+                    if now - os.path.getmtime(fpath) > TRANSCRIPT_TTL:
+                        _delete_file(fpath)
+
+            processing_count = sum(1 for j in job_status.values() if j["status"] == "processing")
+            pending = [jid for jid in job_status if job_status[jid]["status"] == "queued"]
+            for idx, jid in enumerate(pending, 1):
+                job_status[jid]["queue_position"] = idx
+            while processing_count < MAX_CONCURRENT and job_queue:
+                job_id = job_queue.popleft()
+                video_path = job_status[job_id].get("video_path")
+                executor.submit(process_job, job_id, video_path)
+                processing_count += 1
+        time.sleep(0.5)
+
+executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT)
+queue_thread = threading.Thread(target=queue_manager, daemon=True)
+queue_thread.start()
 
 
 def rate_script(transcript = ""):
@@ -100,6 +182,7 @@ def rate_script(transcript = ""):
         )
         completion = client.chat.completions.create(
             model="openrouter/free",
+            timeout=30.0,
             messages=
             [
               {
@@ -127,38 +210,33 @@ def rate_script(transcript = ""):
 
 @app.route('/download-transcript')
 def download_transcript():
-    transcript_path = "transcription.txt"
-    if os.path.exists(transcript_path):
-        return send_file(transcript_path, as_attachment=True)
+    # Return the most recent transcription file from uploads/
+    transcripts = sorted(
+        [f for f in os.listdir(UPLOAD_FOLDER) if f.startswith("transcription_") and f.endswith(".txt")],
+        key=lambda f: os.path.getmtime(os.path.join(UPLOAD_FOLDER, f)),
+        reverse=True,
+    )
+    if transcripts:
+        return send_file(os.path.join(UPLOAD_FOLDER, transcripts[0]), as_attachment=True)
     else:
         return "Transcript not found.", 404
 
 @app.route("/rate")
 def rate_video(video_path):
-    # Initialize thread-local context for this request
-    aiComment = ""
-    
-    # Use unique audio filename based on video filename to support concurrent requests
-    video_filename = os.path.basename(video_path)
-    audio_path = os.path.join(UPLOAD_FOLDER, f"audio_{video_filename}{randint(1000, 9999)}.wav")
-    
     try:
         visual_score = average_blurriness(video_path)
         norm_visual = min(max(visual_score / 1000, 0), 1.0)
 
-        transcript, clear_audio, unclear_audio, transcribedCount =extract_audio(video_path, audio_path)
+        transcript, clear_audio, unclear_audio, transcribedCount = extract_audio(video_path)
 
-        # Safely calculate audio score
         if transcribedCount > 0:
             audio_score = (clear_audio - unclear_audio) / transcribedCount
         else:
             audio_score = 0
-        # Clamp all scores to [0, 1] to prevent negative scores
         norm_audio = min(max(audio_score, 0), 1.0)
         script_raw, aiComment = rate_script(transcript)
         norm_script = min(max(script_raw, 0), 1.0)
         
-        # Weighted average
         final_score = 0.2 * norm_visual + 0.4 * norm_audio + .4 * norm_script
 
         return f'''
@@ -177,37 +255,12 @@ def rate_video(video_path):
         <p>Error: {str(e)}</p>
         <p>Final Score: -1</p>
         '''
-    
-    finally:
-        # Cleanup on success or error
-        if os.path.exists(audio_path):
-            try:
-                os.remove(audio_path)
-            except Exception as e:
-                print(f"Failed to delete audio file {audio_path}: {e}")
-        
-        if os.path.exists(video_path):
-            try:
-                os.remove(video_path)
-            except Exception as e:
-                print(f"Failed to delete video file {video_path}: {e}")
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 @app.route("/", methods=["GET", "POST"])
 def upload_video():
     if request.method == "POST":
-        # Clear the uploads folder before saving the new file
-        for filename in os.listdir(UPLOAD_FOLDER):
-            file_path = os.path.join(UPLOAD_FOLDER, filename)
-            try:
-                if os.path.isfile(file_path) or os.path.islink(file_path):
-                    os.unlink(file_path)
-                elif os.path.isdir(file_path):
-                    shutil.rmtree(file_path)
-            except Exception as e:
-                print(f"Failed to delete {file_path}. Reason: {e}")
-
         if 'video' not in request.files:
             return "No file part"
         file = request.files['video']
@@ -216,30 +269,62 @@ def upload_video():
         if file and allowed_file(file.filename):
             video_path = os.path.join(UPLOAD_FOLDER, file.filename)
             file.save(video_path)
-            # Call rate_video with the uploaded file path
-            result = rate_video(video_path)
+
+            job_id = str(uuid.uuid4())
+            with queue_lock:
+                job_status[job_id] = {
+                    "status": "queued",
+                    "result": None,
+                    "queue_position": len(job_queue) + 1,
+                    "video_path": video_path,
+                    "created_at": time.time(),
+                }
+                job_queue.append(job_id)
+
             return '''
             <!doctype html>
             <html>
             <head>
             <title>AI Video Rater</title>
             <script>
-              // Hide progress message after rating is done
-              window.onload = function() {{
-                document.getElementById('progress').style.display = 'none';
-              }};
+              let position = ''' + str(job_status[job_id]["queue_position"]) + ''';
+              function updateProgress() {
+                document.getElementById('progress').style.display = 'block';
+                document.getElementById('progress').innerText = 'Video queued. Position: ' + position + '...';
+              }
+              function pollStatus() {
+                fetch("/api/status/''' + job_id + '''")
+                  .then(r => r.json())
+                  .then(data => {
+                    if (data.status === "done") {
+                      document.getElementById('result').innerHTML = data.result;
+                      document.getElementById('progress').style.display = 'none';
+                    } else if (data.status === "error") {
+                      document.getElementById('result').innerHTML = '<p>Error: ' + data.error + '</p>';
+                      document.getElementById('progress').style.display = 'none';
+                    } else {
+                      position = data.queue_position;
+                      updateProgress();
+                      setTimeout(pollStatus, 2000);
+                    }
+                  })
+                  .catch(() => setTimeout(pollStatus, 3000));
+              }
+              updateProgress();
+              pollStatus();
             </script>
             </head>
             <body>
             <h1>AI Video Rater</h1>
             <p>If the script score is -1 it means the AI errored out and could not give a rating. Also only works for english videos and videos shorter than 30 minutes</p>
-            <form method=post enctype=multipart/form-data onsubmit="document.getElementById('progress').style.display='block';">
+            <form method=post enctype=multipart/form-data>
               <input type=file name=video accept="video/*" required>
               <input type=submit value=Upload>
             </form>
-            <div id="progress" style="color:blue; font-weight:bold; display:none;">
-              Video Rating in Progress...
-            </div>''' + result + '''
+            <div id="progress" style="color:blue; font-weight:bold;">
+              Video queued...
+            </div>
+            <div id="result"></div>
             <p><a href="/download-transcript" download>
                <button type="button">Download Transcript</button>
             </a></p>
@@ -282,8 +367,9 @@ def api_rate():
     Returns:
       {
         "success": bool,
-        "result": html_string,
-        "error": error_message (if success=false)
+        "job_id": string,
+        "queue_position": int,
+        "message": string
       }
     """
     if request.method == "OPTIONS":
@@ -303,26 +389,66 @@ def api_rate():
 
         filename = os.path.join(UPLOAD_FOLDER, video.filename)
         video.save(filename)
-        
-        print(f"Processing video: {filename}")
-        result = rate_video(filename)
-        
-        return jsonify({"success": True, "result": result})
+
+        job_id = str(uuid.uuid4())
+        with queue_lock:
+            job_status[job_id] = {
+                "status": "queued",
+                "result": None,
+                "queue_position": len(job_queue) + 1,
+                "video_path": filename,
+                "created_at": time.time(),
+            }
+            job_queue.append(job_id)
+
+        return jsonify({
+            "success": True,
+            "job_id": job_id,
+            "queue_position": job_status[job_id]["queue_position"],
+            "message": f"Video queued. Position: {job_status[job_id]['queue_position']}"
+        })
     
     except Exception as e:
         print(f"Error in /api/rate: {str(e)}")
         import traceback
         traceback.print_exc()
         return jsonify({"success": False, "error": str(e)}), 500
+
+@app.route("/api/status/<job_id>", methods=["GET"])
+def job_status_endpoint(job_id):
+    with queue_lock:
+        if job_id not in job_status:
+            print(f"[API] Status poll for {job_id}: not found")
+            return jsonify({"error": "Job not found"}), 404
+
+        job = job_status[job_id]
+        response = {
+            "job_id": job_id,
+            "status": job["status"],
+            "queue_position": job["queue_position"],
+        }
+
+        if job["status"] == "done":
+            response["result"] = job["result"]
+        elif job["status"] == "error":
+            response["error"] = job["result"]
+
+        print(f"[API] Status poll for {job_id}: {job['status']}")
+
+    return jsonify(response)
 @app.route('/api_transcript', methods=['GET', 'OPTIONS'])
 def api_transcript():
     if request.method == "OPTIONS":
         return jsonify({"status": "ok"}), 200
     
-    file_path = 'transcription.txt'
-    try:
-        return send_file(file_path, as_attachment=True)
-    except FileNotFoundError:
+    transcripts = sorted(
+        [f for f in os.listdir(UPLOAD_FOLDER) if f.startswith("transcription_") and f.endswith(".txt")],
+        key=lambda f: os.path.getmtime(os.path.join(UPLOAD_FOLDER, f)),
+        reverse=True,
+    )
+    if transcripts:
+        return send_file(os.path.join(UPLOAD_FOLDER, transcripts[0]), as_attachment=True)
+    else:
         return jsonify({"error": "File not found"}), 404
 
 @app.route("/api/status")
