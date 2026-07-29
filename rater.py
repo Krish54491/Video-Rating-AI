@@ -1,10 +1,11 @@
+from random import randint
+
 import cv2
 import moviepy as mp
 import numpy as np
 import os
 import speech_recognition as sr
 import re
-import threading
 from openai import OpenAI
 from flask import Flask, request, redirect, url_for, render_template_string, send_file, jsonify
 from flask_cors import CORS
@@ -20,10 +21,7 @@ CORS(app,
      allow_headers=["Content-Type", "*"],
      methods=["GET", "POST", "OPTIONS"],
      supports_credentials=True)
-openrouter_key= os.getenv("OPENROUTER_API_KEY")
-
-# Use thread-local storage to prevent concurrent requests from interfering with each other
-request_context = threading.local()
+openrouter_key=os.getenv("OPENROUTER_API_KEY")
 
 UPLOAD_FOLDER = 'uploads'
 ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'webm'}
@@ -31,7 +29,6 @@ ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'webm'}
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-# print("This program will rate a video using AI to rate a transcript of the video. \nThen will rate the visuals on how blurry it is and the audio on how clear it is")
 
 def extract_frames(video_path, frame_interval=30):
     cap = cv2.VideoCapture(video_path)
@@ -61,41 +58,40 @@ def average_blurriness(video_path):
 def extract_audio(video_path, audio_path):
     video = mp.VideoFileClip(video_path)
     video.audio.write_audiofile(audio_path)
-
+    transcribedCount = 0 
+    transcript = ""
+    unclear_audio = 0
+    clear_audio = 0
     r = sr.Recognizer()
     with sr.AudioFile(audio_path) as source:
         totalDuration = int(source.DURATION)
         chunkDuration = 30 # change this to change how long it listens before transcribing (less is recommended) the shorter it is the longer the rating will take
-        # print(f"Audio duration: {totalDuration:.2f} sec")
         for i in range(0, totalDuration, chunkDuration):
-            # print(f"Transcribing chunk {i}–{i+chunkDuration} seconds...")
-            request_context.transcribedCount += 1
+            transcribedCount += 1
             try:
                 audio = r.record(source,duration=chunkDuration)
                 text = r.recognize_google(audio)
                 if(len(text) > 10):
-                    request_context.clear_audio+=1
-                request_context.transcript += text + "\n "
-                #print("Transcription: " + text)s
+                    clear_audio+=1
+                transcript += text + "\n "
                 with open("transcription.txt", "w") as f:
-                    f.write(request_context.transcript)
+                    f.write(transcript)
             except sr.UnknownValueError:
-                # print("Could not understand audio")
-                request_context.unclear_audio+= 1
+                unclear_audio += 1
             except sr.RequestError as e:
                 print("Could not request results from Google Speech Recognition service; {0}".format(e))
         video.audio.close()
         video.close()
-        return audio_path
+        return transcript, clear_audio, unclear_audio, transcribedCount
 
 
-def rate_script():
-    if(not request_context.transcript):
-       return -1
+def rate_script(transcript = ""):
+    if(not transcript):
+       return -1, "No transcript found"
     
     if not openrouter_key:
         print("ERROR: OPENROUTER_API_KEY not set!")
-        return -1
+        return -1, "No API Key"
     
     try:
         client = OpenAI(
@@ -103,20 +99,20 @@ def rate_script():
             api_key=openrouter_key,
         )
         completion = client.chat.completions.create(
-            model="openai/gpt-oss-120b:free",
+            model="openrouter/free",
             messages=
             [
               {
                 "role": "user",
-                "content": ("Rate how good this video is out of ten based on the transcript of it, before giving your rating say exactly as follows \\\"My final rating for the video is\\\" You must say that before giving your number rating! Under no circumstances should you add asterisks! Transcript:" + request_context.transcript)
+                "content": ("Rate how good this video is out of ten based on the transcript of it, before giving your rating say exactly as follows \\\"My final rating for the video is\\\" You must say that before giving your number rating! Under no circumstances should you add asterisks! Transcript:" + transcript)
                 }
             ]
         )
 
         try:
-            request_context.aiComment = completion.choices[0].message.content
+            aiComment = completion.choices[0].message.content
             print(completion.choices[0].message.content)
-            script_score = float((re.search(r'My final rating for the video is\s+(\d+(?:\.\d+)?)', completion.choices[0].message.content, re.IGNORECASE)).group(1))
+            script_score = float((re.search(r'My final rating for the video is\s+(\d+(?:\.\d+)?)', completion.choices[0].message.content, re.IGNORECASE)).group(1)) *.1
 
         except Exception as e:
             print("Error parsing response:", e)
@@ -124,10 +120,10 @@ def rate_script():
 
         
         # print(f"Transcript Script Score: {script_score:.2f}")
-        return script_score*.1
+        return script_score, aiComment
     except Exception as e:
         print(f"Error calling OpenRouter API: {str(e)}")
-        return -1
+        return -1, "Error calling OpenRouter API"
 
 @app.route('/download-transcript')
 def download_transcript():
@@ -140,46 +136,36 @@ def download_transcript():
 @app.route("/rate")
 def rate_video(video_path):
     # Initialize thread-local context for this request
-    request_context.transcript = ""
-    request_context.aiComment = ""
-    request_context.unclear_audio = 0
-    request_context.clear_audio = 0
-    request_context.transcribedCount = 0
+    aiComment = ""
     
     # Use unique audio filename based on video filename to support concurrent requests
     video_filename = os.path.basename(video_path)
-    audio_path = os.path.join(UPLOAD_FOLDER, f"audio_{video_filename}.wav")
+    audio_path = os.path.join(UPLOAD_FOLDER, f"audio_{video_filename}{randint(1000, 9999)}.wav")
     
     try:
-        # print("Analyzing video clarity...")
         visual_score = average_blurriness(video_path)
         norm_visual = min(max(visual_score / 1000, 0), 1.0)
-        # print(f"Blurriness score: {(norm_visual*10):.2f}")
-        # print("Extracting and analyzing audio...")
-        extract_audio(video_path, audio_path)
+
+        transcript, clear_audio, unclear_audio, transcribedCount =extract_audio(video_path, audio_path)
 
         # Safely calculate audio score
-        if request_context.transcribedCount > 0:
-            audio_score = (request_context.clear_audio - request_context.unclear_audio) / request_context.transcribedCount
+        if transcribedCount > 0:
+            audio_score = (clear_audio - unclear_audio) / transcribedCount
         else:
             audio_score = 0
-        # print(f"Audio RMS score: {(audio_score*10):.5f}")
-
         # Clamp all scores to [0, 1] to prevent negative scores
         norm_audio = min(max(audio_score, 0), 1.0)
-        script_raw = rate_script()
+        script_raw, aiComment = rate_script(transcript)
         norm_script = min(max(script_raw, 0), 1.0)
         
         # Weighted average
         final_score = 0.2 * norm_visual + 0.4 * norm_audio + .4 * norm_script
-        # print(f"\nFinal Content Quality Score (0–10): {(final_score*10):.2f}")
 
-        temp_aiComment = request_context.aiComment
         return f'''
         <p>Visual Score: {(norm_visual*10):.2f}</p>
         <p>Audio Score: {(norm_audio*10):.2f}</p>
         <p>Script Score: {(norm_script*10):.2f}</p>
-        <p>AI Comment: {temp_aiComment}</p>
+        <p>AI Comment: {aiComment}</p>
         <p>Final Score: {(final_score*10):.2f}</p>
         '''
     
