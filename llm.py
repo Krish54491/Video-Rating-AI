@@ -45,7 +45,7 @@ def _schema(parts):
         properties[f"{part}_score"] = {"type": "number", "description": "0 (terrible) to 10 (excellent)"}
         properties[f"{part}_issues"] = {"type": "array", "items": {"type": "string"},
                                         "description": "Up to 3 short, specific problems. Empty if there are none."}
-    properties["comment"] = {"type": "string", "description": "2 to 4 plain sentences of feedback for the creator"}
+    properties["comment"] = {"type": "string", "description": "2 or 3 short, plain sentences of feedback for the creator"}
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 

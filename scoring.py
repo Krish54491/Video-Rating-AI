@@ -17,7 +17,7 @@ from faster_whisper.vad import VadOptions, get_speech_timestamps
 SAMPLE_RATE = 16000
 FAST_MODEL = "tiny.en"
 ACCURATE_MODEL = "small"
-CPU_THREADS = int(os.getenv("WHISPER_THREADS", "4"))
+CPU_THREADS = int(os.getenv("WHISPER_THREADS", "8"))
 
 FRAME_COUNT = 12
 FRAME_HEIGHT = 720      # frames are scaled to this short side so blur is comparable
