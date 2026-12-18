@@ -32,6 +32,7 @@ def test_parses_messy_replies(text):
     None, "", "My final rating for the video is 7",
     json.dumps({**GOOD, "script_score": 70}),
     json.dumps({**GOOD, "script_score": -1}),
+    json.dumps({**GOOD, "script_score": 0}),
     json.dumps({**GOOD, "script_score": True}),
     json.dumps({**GOOD, "script_score": "great"}),
     json.dumps({**GOOD, "comment": ""}),
