@@ -149,7 +149,9 @@ class Jobs:
             if job["status"] in UNFINISHED:
                 wait = self._wait(job)
                 data["estimated_seconds"] = round(wait)
-                data["offer_email"] = wait > EMAIL_THRESHOLD and not job["email"] and mailer.is_set_up()
+                # Also offered when a job that looked short turns out to be slow.
+                slow = max(wait, time.time() - job["created"]) > EMAIL_THRESHOLD
+                data["offer_email"] = slow and not job["email"] and mailer.is_set_up()
                 data["email_set"] = bool(job["email"])
                 if job["status"] == "queued":
                     data["queue_position"] = self._queue(job["lane"]).index(job) + 1
