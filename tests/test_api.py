@@ -164,6 +164,16 @@ def test_email_is_sent_once_when_the_job_finishes(client, monkeypatch):
     assert client.post(url, json={"email": "me@example.com"}).get_json()["code"] == "job_finished"
 
 
+def test_email_is_offered_when_a_short_job_turns_out_slow(monkeypatch):
+    monkeypatch.setattr(mailer, "is_set_up", lambda: True)
+    queue = jobs_module.Jobs(start=False)
+    job_id = queue.add("a", info=info(20))
+    assert queue.status(job_id)["offer_email"] is False
+    started = time.time() - 31
+    queue.jobs[job_id].update(status="processing", created=started, started=started)
+    assert queue.status(job_id)["offer_email"] is True
+
+
 def test_errors_are_json_and_site_is_allowed(client):
     for url in ("/nope", "/api/status/nope", "/api/transcript/nope"):
         reply = client.get(url, headers={"Origin": "https://krish544.com"})
