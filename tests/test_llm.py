@@ -65,7 +65,77 @@ def test_bad_openrouter_reply_falls_back_to_gemini(monkeypatch, keys):
     monkeypatch.setattr(llm, "_post", fake)
     rating = llm.rate_upload("hello", FRAMES)
     assert rating["model"] == llm.GEMINI_MODELS[0]
-    assert len(calls) == 3
+    assert len(calls) == 2
+
+
+# What OpenRouter sent on 2026-12-19, when Nvidia was down and Google was rate limiting.
+OUTAGE = {"error": {"message": "Provider returned error", "code": 503, "metadata": {
+    "raw": '{"error":{"message":"content safety screening is temporarily unavailable"}}',
+    "provider_name": "Nvidia", "is_byok": False,
+    "previous_errors": [{"code": 429, "message": "Provider returned error", "provider_name": "Google AI Studio"}]}}}
+
+
+def http_error(code, **body):
+    return httpx.HTTPStatusError(str(code), request=httpx.Request("POST", "https://test"),
+                                 response=httpx.Response(code, **body))
+
+
+def gemini_reply(rating):
+    return {"candidates": [{"content": {"parts": [{"text": json.dumps(rating)}]}}]}
+
+
+def test_outage_and_slow_gemini_still_get_a_rating(monkeypatch, keys, capsys):
+    sent = []
+
+    def fake(url, headers, body, timeout):
+        sent.append((url, body, timeout))
+        if "openrouter" in url:
+            raise http_error(503, json=OUTAGE)
+        if "lite" not in url:
+            raise httpx.ReadTimeout("took too long")
+        return gemini_reply(GOOD)
+
+    monkeypatch.setattr(llm, "_post", fake)
+    assert llm.rate_upload("hello", FRAMES, budget=25)["model"] == "gemini-3.5-flash-lite"
+    _, flash, lite = sent
+    assert flash[2] <= 10
+    assert flash[1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert "thinkingConfig" not in lite[1]["generationConfig"]
+    log = capsys.readouterr().out
+    assert "Google AI Studio 429, Nvidia 503 (content safety screening is temporarily unavailable)" in log
+
+
+@pytest.mark.parametrize("gemini_key, waits", [("test", [0]), ("", [2])])
+def test_openrouter_gets_a_second_chance(monkeypatch, keys, gemini_key, waits):
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+    slept, asked = [], []
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+
+    def fake(url, headers, body, timeout):
+        if "openrouter" not in url:
+            raise httpx.ReadTimeout("took too long")
+        asked.append(body["models"][0])
+        if len(asked) == 1:
+            raise http_error(503, json=OUTAGE)
+        return {"choices": [{"message": {"content": json.dumps(GOOD)}}]}
+
+    monkeypatch.setattr(llm, "_post", fake)
+    assert llm.rate_upload("hello", FRAMES)["scores"]["script"] == 7
+    assert asked == llm.OPENROUTER_MODELS[:2]
+    assert slept == waits
+
+
+@pytest.mark.parametrize("body", [{"json": OUTAGE}, {"text": "<html>Bad gateway</html>"}, {"json": {"error": "down"}},
+                                  {"json": []}, {"json": {"error": {"code": 503, "metadata": None}}}])
+def test_outage_everywhere_gives_a_clear_message(monkeypatch, keys, body):
+    def fake(url, headers, sent, timeout):
+        raise http_error(503, **body)
+
+    monkeypatch.setattr(llm, "_post", fake)
+    with pytest.raises(llm.LLMError, match="temporarily down"):
+        llm.rate_upload("hello", FRAMES)
+    with pytest.raises(llm.LLMError, match="temporarily down"):
+        llm.rate_youtube("dQw4w9WgXcQ")
 
 
 def test_rate_limit_gives_a_clear_message(monkeypatch, keys):
