@@ -23,6 +23,11 @@ MAX_UNFINISHED = int(os.getenv("MAX_UNFINISHED_PER_USER", "2"))
 ORIGINS = os.getenv("ALLOWED_ORIGINS",
                     "https://krish544.com,https://www.krish544.com,http://localhost:5173,http://localhost:8788")
 
+for key, use in (("OPENROUTER_API_KEY", "AI ratings will rely on Gemini alone"),
+                 ("GEMINI_API_KEY", "YouTube links and backup AI ratings are off")):
+    if not os.getenv(key):
+        print(f"[setup] {key} is not set: {use}")
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = CHUNK_SIZE + 1024 * 1024
 CORS(app, resources={r"/*": {"origins": ORIGINS.split(",")}}, allow_headers=["Content-Type"],

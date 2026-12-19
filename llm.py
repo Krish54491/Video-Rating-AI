@@ -30,6 +30,10 @@ class LLMError(Exception):
     """No usable rating. The message is safe to show to the user."""
 
 
+class ServiceDown(LLMError):
+    """The AI services themselves are failing, so the video isn't to blame."""
+
+
 class BadReply(Exception):
     """The model answered, but not with a valid rating."""
 
@@ -135,11 +139,12 @@ def _ask_openrouter(models, prompt, images, rated, timeout):
     return parse_rating(data["choices"][0]["message"].get("content"), rated)
 
 
-def _ask_gemini(model, content, rated, timeout):
+def _ask_gemini(model, content, rated, timeout, thinking=None):
+    config = {"responseMimeType": "application/json", "responseJsonSchema": _schema(rated)}
+    if thinking:
+        config["thinkingConfig"] = {"thinkingLevel": thinking}
     data = _post(GEMINI_URL.format(model), {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-                 {"contents": [{"role": "user", "parts": content}],
-                  "generationConfig": {"responseMimeType": "application/json",
-                                       "responseJsonSchema": _schema(rated)}}, timeout)
+                 {"contents": [{"role": "user", "parts": content}], "generationConfig": config}, timeout)
     try:
         reply = data["candidates"][0]["content"]["parts"]
     except (KeyError, IndexError):
@@ -147,25 +152,54 @@ def _ask_gemini(model, content, rated, timeout):
     return parse_rating("".join(p.get("text", "") for p in reply if not p.get("thought")), rated)
 
 
-def _first_success(attempts, budget):
-    """Run (name, function) attempts in order until one works or time runs out."""
+def _explain(response):
+    """Say which providers failed and why. OpenRouter tries several before it gives up."""
+    try:
+        error = response.json()["error"]
+        details = error["metadata"]
+        tries = [f"{t['provider_name']} {t['code']}" for t in details.get("previous_errors") or []]
+        reason = str(details.get("raw") or error["message"])
+        try:
+            reason = json.loads(reason)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass    # not every provider wraps its reason in JSON
+        tries.append(f"{details['provider_name']} {error['code']} ({str(reason)[:200]})")
+        return ", ".join(tries)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return f"HTTP {response.status_code} {response.text[:300]}"
+
+
+def _first_success(attempts, budget, pause=0):
+    """Run (name, function) attempts in order until one works or time runs out.
+    `pause` is how many seconds to wait after a service says it's down."""
     deadline = time.monotonic() + budget
-    limited = False
+    limited = down = wait = False
     for name, ask in attempts:
-        left = deadline - time.monotonic()
+        if wait:
+            time.sleep(pause)
+            wait = False
+        started = time.monotonic()
+        left = deadline - started
         if left < 2:
+            print(f"[llm] {name}: skipped, out of time")
             break
         try:
             rating = ask(left)
             rating["model"] = name
+            print(f"[llm] {name}: rated in {time.monotonic() - started:.1f}s")
             return rating
         except httpx.HTTPStatusError as e:
             limited = limited or e.response.status_code in (402, 429)
-            print(f"[llm] {name}: HTTP {e.response.status_code} {e.response.text[:300]}")
+            if e.response.status_code >= 500:
+                down = wait = True
+            problem = _explain(e.response)
         except (httpx.HTTPError, BadReply, ValueError) as e:
-            print(f"[llm] {name}: {type(e).__name__}: {e}")
+            problem = f"{type(e).__name__}: {e}"
+        print(f"[llm] {name}: failed after {time.monotonic() - started:.1f}s: {problem}")
     if limited:
         raise LLMError("The free AI models have reached their limit. Please try again later.")
+    if down:
+        raise ServiceDown("The free AI services are temporarily down. Please try again in a few minutes.")
     raise LLMError("The AI models didn't give a usable rating this time.")
 
 
@@ -185,20 +219,25 @@ def rate_upload(transcript, frames, budget=60):
               + "\nThe transcript is automatic, so ignore small transcription mistakes.\n\n<transcript>\n"
               + shorten(transcript).replace("</transcript>", "") + "\n</transcript>")
     images = encode_frames(frames)
-    attempts = []
+    share = budget * 0.4    # the most one try may use, so a slow model can't block its backups
+    openrouter, gemini = [], []
     if os.getenv("OPENROUTER_API_KEY"):
         # Start each try with a different model, so one bad model can't fail twice.
         for i in range(min(2, len(OPENROUTER_MODELS))):
             order = OPENROUTER_MODELS[i:] + OPENROUTER_MODELS[:i]
-            attempts.append((order[0], lambda left, order=order: _ask_openrouter(
-                order[:3], prompt, images, UPLOAD_PARTS, min(left, max(budget * 0.4, 5)))))
+            openrouter.append((order[0], lambda left, order=order: _ask_openrouter(
+                order[:3], prompt, images, UPLOAD_PARTS, min(left, share))))
     if os.getenv("GEMINI_API_KEY"):
         content = [{"inline_data": {"mime_type": "image/jpeg", "data": i}} for i in images] + [{"text": prompt}]
         for model in GEMINI_MODELS:
-            attempts.append((model, lambda left, model=model: _ask_gemini(model, content, UPLOAD_PARTS, left)))
-    if not attempts:
+            # Flash thinks for longer by default. The lite models already barely think.
+            thinking = None if "lite" in model else "low"
+            gemini.append((model, lambda left, model=model, thinking=thinking: _ask_gemini(
+                model, content, UPLOAD_PARTS, min(left, share), thinking)))
+    if not openrouter and not gemini:
         raise LLMError("AI ratings aren't set up on this server.")
-    return _first_success(attempts, budget)
+    # Gemini goes between the OpenRouter tries, which gives an outage there time to pass.
+    return _first_success(openrouter[:1] + gemini + openrouter[1:], budget, pause=0 if gemini else 2)
 
 
 # ---------- YouTube ----------
@@ -240,6 +279,8 @@ def rate_youtube(video_id, budget=240):
                 for model in GEMINI_MODELS]
     try:
         return _first_success(attempts, budget)
+    except ServiceDown:
+        raise
     except LLMError as e:
         if "limit" in str(e):
             raise LLMError("The free YouTube rating limit has been reached. Try again later, or upload the video.")
