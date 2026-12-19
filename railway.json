@@ -5,7 +5,7 @@
   },
   "deploy": {
     "numReplicas": 1,
-    "sleepApplication": true,
+    "sleepApplication": false,
     "healthcheckPath": "/api/status",
     "healthcheckTimeout": 120,
     "restartPolicyType": "ON_FAILURE"
