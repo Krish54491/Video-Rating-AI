@@ -263,12 +263,12 @@ def part(score, reason=None):
 
 
 def test_final_score_uses_weights():
-    assert review.build_review(part(5), part(10), part(0))["final_score"] == 5.0
+    assert review.build_review(part(5), part(10), part(0))["final_score"] == 4.5
 
 
 def test_missing_part_is_skipped_not_zero():
     result = review.build_review(part(6), part(9), part(None, "AI limit reached."))
-    assert result["final_score"] == 8.0
+    assert result["final_score"] == 7.5
     assert "Script Score: Not rated. AI limit reached." in review.as_text(result)
 
 

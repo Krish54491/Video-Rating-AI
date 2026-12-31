@@ -1,7 +1,7 @@
 """Combines the three scores into one review and formats it for the page and email."""
 from html import escape
 
-WEIGHTS = {"visual": 0.2, "audio": 0.4, "script": 0.4}
+WEIGHTS = {"visual": 0.3, "audio": 0.3, "script": 0.4}
 
 
 def build_review(visual, audio, script, comment=None, rated_by=None):

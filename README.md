@@ -4,8 +4,8 @@ Upload a video (or paste a YouTube link) and get a score out of 10 for its visua
 ## How it rates
 | Part | Weight | How |
 | --- | --- | --- |
-| Visual | 20% | Samples frames for blur, lighting, shake and resolution, then an AI checks a few screenshots |
-| Audio | 40% | Voice compared with background noise, distortion, loudness and how clear the speech is |
+| Visual | 30% | Samples frames for blur, lighting, shake and resolution, then an AI checks a few screenshots |
+| Audio | 30% | Voice compared with background noise, distortion, loudness and how clear the speech is |
 | Script | 40% | Whisper transcribes the speech on the server, then an AI rates the transcript |
 
 A part that can't be rated is skipped, not counted as 0. Public YouTube videos are watched and rated by Gemini instead of being downloaded.
