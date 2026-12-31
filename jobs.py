@@ -108,7 +108,7 @@ class Jobs:
     # ---------- adding and reading jobs ----------
 
     def add(self, ip, path=None, info=None, video_id=None):
-        lane, seconds = ("youtube", 40) if video_id else estimate(info, self.speed)
+        lane, seconds = ("youtube", 70) if video_id else estimate(info, self.speed)
         job = {"id": uuid.uuid4().hex, "ip": ip, "lane": lane, "estimate": seconds, "path": path, "info": info,
                "video_id": video_id, "status": "queued", "stage": "Waiting in line", "created": time.time(),
                "started": None, "finished": None, "email": None, "review": None, "transcript": "", "error": None}

@@ -8,7 +8,7 @@ import json
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeout
 
 import cv2
@@ -20,13 +20,12 @@ OPENROUTER_MODELS = os.getenv(
     "nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free",
 ).split(",")
 GEMINI_MODELS = os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
-# Flash is often busy, so try another strong model and then Flash again before settling for Lite.
-YOUTUBE_MODELS = os.getenv(
-    "YOUTUBE_MODELS", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
-GEMINI_URL ="https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
+# Asked at the same time, because one is often busy. Lite models are only asked if the others fail.
+YOUTUBE_MODELS = os.getenv("YOUTUBE_MODELS", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite").split(",")
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 MAX_TRANSCRIPT = 24000  # characters
 
-_pool = ThreadPoolExecutor(8)
+_pool = ThreadPoolExecutor(16)  # enough for the YouTube models that are asked at the same time
 
 
 class LLMError(Exception):
@@ -270,7 +269,26 @@ def check_youtube(video_id):
         return None
 
 
-def rate_youtube(video_id, budget=240):
+def _most_useful(errors):
+    """Prefer an error that names the cause (an outage or a limit) over a vague one."""
+    return max(errors, key=lambda e: isinstance(e, ServiceDown) or "limit" in str(e))
+
+
+def _race(attempts, budget):
+    """Run every attempt at the same time and return the first rating. Each gets one retry if there's time."""
+    pool = ThreadPoolExecutor(len(attempts))
+    races = [pool.submit(_first_success, [attempt] * 2, budget, 3) for attempt in attempts]
+    pool.shutdown(wait=False)   # don't wait for the slower ones
+    errors = []
+    for race in as_completed(races):
+        try:
+            return race.result()
+        except LLMError as e:
+            errors.append(e)
+    raise _most_useful(errors)
+
+
+def rate_youtube(video_id, strong_seconds=75, lite_seconds=60):
     if not os.getenv("GEMINI_API_KEY"):
         raise LLMError("YouTube ratings aren't set up on this server.")
     prompt = ("Watch and listen to this video, then rate it.\n"
@@ -279,19 +297,22 @@ def rate_youtube(video_id, budget=240):
                 "even when the words are understandable.")
     content = [{"file_data": {"file_uri": f"https://www.youtube.com/watch?v={video_id}"}}, {"text": prompt}]
 
-    def ask(model, left):
-        if "lite" in model:     # barely thinks by default
-            return _ask_gemini(model, content, YOUTUBE_PARTS, min(left, budget * 0.7), "high")
-        # Keep about a minute for Lite, in case the stronger models are all slow.
-        return _ask_gemini(model, content, YOUTUBE_PARTS, min(max(left - 60, 5), budget * 0.7))
-
-    attempts = [(model, lambda left, model=model: ask(model, left)) for model in YOUTUBE_MODELS]
-    try:
-        return _first_success(attempts, budget, pause=3)
-    except ServiceDown:
-        raise
-    except LLMError as e:
-        if "limit" in str(e):
-            raise LLMError("The free YouTube rating limit has been reached. Try again later, or upload the video.")
-        raise LLMError("This YouTube video couldn't be rated. It may be unlisted, age-restricted or too long. "
-                       "You can upload the file instead.")
+    strong, lite = [], []
+    for model in YOUTUBE_MODELS:
+        thinking = "high" if "lite" in model else None      # the lite models barely think by default
+        (lite if "lite" in model else strong).append((model, lambda left, model=model, thinking=thinking: _ask_gemini(
+            model, content, YOUTUBE_PARTS, left, thinking)))
+    errors = []
+    for attempts, seconds in ((strong, strong_seconds), (lite, lite_seconds)):
+        if attempts:
+            try:
+                return _race(attempts, seconds)
+            except LLMError as e:
+                errors.append(e)
+    error = _most_useful(errors)
+    if isinstance(error, ServiceDown):
+        raise error
+    if "limit" in str(error):
+        raise LLMError("The free YouTube rating limit has been reached. Try again later, or upload the video.")
+    raise LLMError("This YouTube video couldn't be rated. It may be unlisted, age-restricted or too long. "
+                   "You can upload the file instead.")
