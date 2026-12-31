@@ -132,10 +132,69 @@ def test_outage_everywhere_gives_a_clear_message(monkeypatch, keys, body):
         raise http_error(503, **body)
 
     monkeypatch.setattr(llm, "_post", fake)
+    monkeypatch.setattr(llm.time, "sleep", lambda seconds: None)
     with pytest.raises(llm.LLMError, match="temporarily down"):
         llm.rate_upload("hello", FRAMES)
     with pytest.raises(llm.LLMError, match="temporarily down"):
         llm.rate_youtube("dQw4w9WgXcQ")
+
+
+YOUTUBE_GOOD = {**GOOD, "audio_score": 8, "audio_issues": []}
+
+
+def youtube_calls(monkeypatch, respond):
+    """Fake Gemini with respond(model, timeout). Returns the (model, body, timeout) calls and the pauses."""
+    calls, slept = [], []
+
+    def fake(url, headers, body, timeout):
+        model = url.split("/models/")[1].split(":")[0]
+        calls.append((model, body, timeout))
+        return respond(model, timeout)
+
+    monkeypatch.setattr(llm, "_post", fake)
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    return calls, slept
+
+
+def test_busy_youtube_model_moves_to_another_strong_one(monkeypatch, keys):
+    def respond(model, timeout):
+        if model == "gemini-3.8-flash":
+            raise http_error(503, json={"error": {"code": 503, "status": "UNAVAILABLE"}})
+        return gemini_reply(YOUTUBE_GOOD)
+
+    calls, slept = youtube_calls(monkeypatch, respond)
+    assert llm.rate_youtube("dQw4w9WgXcQ")["model"] == "gemini-3.6-flash"
+    assert [model for model, _, _ in calls] == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert slept == [3]
+
+
+def test_youtube_uses_lite_last_and_makes_it_think(monkeypatch, keys):
+    def respond(model, timeout):
+        if "lite" not in model:
+            raise http_error(503, json={"error": {"code": 503, "status": "UNAVAILABLE"}})
+        return gemini_reply(YOUTUBE_GOOD)
+
+    calls, _ = youtube_calls(monkeypatch, respond)
+    assert llm.rate_youtube("dQw4w9WgXcQ")["model"] == "gemini-3.5-flash-lite"
+    assert [model for model, _, _ in calls] == [
+        "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert all("thinkingConfig" not in body["generationConfig"] for _, body, _ in calls[:-1])
+    assert calls[-1][1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
+
+
+def test_slow_youtube_models_leave_time_for_lite(monkeypatch, keys):
+    clock = [1000.0]
+
+    def respond(model, timeout):
+        if "lite" not in model:
+            clock[0] += timeout
+            raise httpx.ReadTimeout("took too long")
+        return gemini_reply(YOUTUBE_GOOD)
+
+    calls, _ = youtube_calls(monkeypatch, respond)
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock[0])
+    assert llm.rate_youtube("dQw4w9WgXcQ")["model"] == "gemini-3.5-flash-lite"
+    assert calls[-1][2] >= 50
 
 
 def test_rate_limit_gives_a_clear_message(monkeypatch, keys):

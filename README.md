@@ -32,7 +32,8 @@ Put these in a `.env` file locally, or in the service's variables on Railway.
 | `VIDEOS_PER_HOUR`, `MAX_UNFINISHED_PER_USER` | Limits per visitor | 10, 2 |
 | `MAX_UPLOAD_GB`, `MAX_VIDEO_MINUTES`, `DISK_LIMIT_GB` | Size limits | 10, 120, 80 |
 | `FAST_WORKERS`, `LONG_WORKERS`, `WHISPER_THREADS` | Processing | 2, 1, 8 |
-| `OPENROUTER_MODELS`, `GEMINI_MODELS` | Which AI models to use, in order | see `llm.py` |
+| `OPENROUTER_MODELS`, `GEMINI_MODELS` | Which AI models rate uploads, in order | see `llm.py` |
+| `YOUTUBE_MODELS` | Which Gemini models rate YouTube links, in order. Repeat one to retry it | see `llm.py` |
 
 ## Deploy on Railway
 `railway.json` and the `Dockerfile` set everything up, including Serverless, so it sleeps when nobody is using it. Keep it at **one replica**: the queue lives in memory. That also means a redeploy loses unfinished videos.
