@@ -68,6 +68,7 @@ Give each score separately, in this order:
 Use decimals when a score falls between two levels. Never pick a safe 7 or 8 because you are unsure: unsure means 5.
 
 script_score: is the content worth a viewer's time? Judge the hook, substance, structure, pacing, originality and payoff. If hardly anyone speaks, judge what happens in the video instead.
+The hook (the intro, usually the first few seconds) has one test: would a viewer stay because of it? If yes, it is a good hook, even if it is exaggerated, dramatic or clickbait. Never list clickbait as a problem with the hook or lower a score for it. A hook is only bad if it is slow, confusing or gives no reason to stay. This applies to the hook alone. Judge the rest of the video normally: if it never delivers what the hook promised, that is a problem with the rest, not the hook.
 1 = you want to click off almost at once. It has nothing to offer, makes no sense, or insults the viewer's time.
 2 = genuinely bad. Finishing it would feel like a waste of time.
 3 = you want to leave because it is badly made or pointless: rambling, padding, no clear idea, or a promise it never delivers.
